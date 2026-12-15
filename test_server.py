@@ -95,6 +95,7 @@ class DeleteDuplicateVehicleTests(unittest.TestCase):
         active_id = self.seed_vehicle("ACTIVE100", "Assigned")
         queued_id = self.seed_vehicle("QUEUE100", "Queued", assigned=False)
         with server.connect() as db:
+            server.execute(db, "UPDATE members SET available_today=0 WHERE id<>1")
             server.execute(
                 db,
                 "UPDATE members SET current_load=1,overall_load=1,auto_count=1 WHERE id=1",
@@ -443,6 +444,7 @@ class DeleteDuplicateVehicleTests(unittest.TestCase):
         active_id = self.seed_vehicle("FREC-ACTIVE100", "Assigned")
         queued_id = self.seed_vehicle("CTC-QUEUE100", "Queued", assigned=False)
         with server.connect() as db:
+            server.execute(db, "UPDATE members SET available_today=0 WHERE id<>1")
             server.execute(db, "UPDATE vehicles SET location='CTC' WHERE id=?", (queued_id,))
             server.execute(db, "UPDATE members SET current_load=1,overall_load=1,auto_count=1 WHERE id=1")
         response = ResponseRecorder()
@@ -614,6 +616,27 @@ class DeleteDuplicateVehicleTests(unittest.TestCase):
         server.Handler.assign_vehicle(response, queued, {"assignMode": "Auto"})
         self.assertEqual(response.status, 200)
         self.assertNotEqual(response.value["assignedTo"], "Dheeraj Adabala")
+
+
+    def test_queue_prefers_lowest_eligible_load_over_triggering_member(self):
+        first = self.seed_vehicle("FAIR-QUEUE-1", "Queued", assigned=False)
+        second = self.seed_vehicle("FAIR-QUEUE-2", "Queued", assigned=False)
+        with server.connect() as db:
+            server.execute(db, "UPDATE members SET available_today=0, current_load=0, overall_load=0")
+            server.execute(db, "UPDATE members SET available_today=1, overall_load=6 WHERE id=10")
+            server.execute(db, "UPDATE members SET available_today=1, overall_load=4 WHERE id=9")
+            server.execute(db, "UPDATE members SET available_today=1, overall_load=5 WHERE id IN (2,5)")
+            server.execute(db, "UPDATE members SET available_today=1, is_active=0 WHERE id=1")
+            server.execute(db, "UPDATE members SET available_today=1, current_load=1 WHERE id=3")
+            result = server.assign_oldest_waiting(db, 10)
+            self.assertEqual(result[1]["id"], 9)
+            self.assertEqual(result[0]["id"], first)
+            self.assertEqual(server.execute(db, "SELECT assigned_to FROM vehicles WHERE id=?", (first,)).fetchone()["assigned_to"], 9)
+            self.assertEqual(server.execute(db, "SELECT status FROM vehicles WHERE id=?", (second,)).fetchone()["status"], "Queued")
+            self.assertEqual(server.execute(db, "SELECT overall_load FROM members WHERE id=9").fetchone()["overall_load"], 5)
+            self.assertEqual(server.execute(db, "SELECT overall_load FROM members WHERE id=10").fetchone()["overall_load"], 6)
+            result = server.assign_oldest_waiting(db, 10)
+            self.assertEqual(result[1]["id"], 2)
 
 
 if __name__ == "__main__":
