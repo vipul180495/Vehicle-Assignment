@@ -72,6 +72,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS members (
           id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, location TEXT NOT NULL,
           available_today INTEGER NOT NULL DEFAULT 1,
+          is_active INTEGER NOT NULL DEFAULT 1,
           current_load INTEGER NOT NULL DEFAULT 0,
           overall_load INTEGER NOT NULL DEFAULT 0,
           manual_count INTEGER NOT NULL DEFAULT 0,
@@ -128,13 +129,17 @@ def init_db():
             db.execute("ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS completion_notice_status TEXT")
             db.execute("ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS completion_notice_target TEXT")
             db.execute("ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS completion_notice_error TEXT")
+            db.execute("ALTER TABLE members ADD COLUMN IF NOT EXISTS is_active INTEGER NOT NULL DEFAULT 1")
             for member in SEED_MEMBERS:
                 db.execute(
                     "INSERT INTO members(id,name,location) VALUES(%s,%s,%s) ON CONFLICT (id) DO NOTHING",
                     member,
                 )
+            db.execute("UPDATE members SET is_active=0,available_today=0 WHERE id=1 AND name='Dheeraj Adabala'")
         else:
             db.executescript(schema)
+            if "is_active" not in {row["name"] for row in db.execute("PRAGMA table_info(members)")}:
+                db.execute("ALTER TABLE members ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
             vehicle_columns = {row["name"] for row in db.execute("PRAGMA table_info(vehicles)")}
             if "hold_reason" not in vehicle_columns:
                 db.execute("ALTER TABLE vehicles ADD COLUMN hold_reason TEXT")
@@ -163,6 +168,7 @@ def init_db():
             db.executemany(
                 "INSERT OR IGNORE INTO members(id,name,location) VALUES(?,?,?)", SEED_MEMBERS
             )
+            db.execute("UPDATE members SET is_active=0,available_today=0 WHERE id=1 AND name='Dheeraj Adabala'")
 
 
 def sql(query):
@@ -193,7 +199,7 @@ def assign_oldest_waiting(db, member_id):
     member_lock = " FOR UPDATE" if USE_POSTGRES else ""
     member = execute(
         db,
-        "SELECT * FROM members WHERE id=? AND available_today=1 AND current_load=0" + member_lock,
+        "SELECT * FROM members WHERE id=? AND is_active=1 AND available_today=1 AND current_load=0" + member_lock,
         (member_id,),
     ).fetchone()
     if not member:
@@ -233,7 +239,7 @@ def resume_oldest_held(db, member_id):
     member_lock = " FOR UPDATE" if USE_POSTGRES else ""
     member = execute(
         db,
-        "SELECT * FROM members WHERE id=? AND available_today=1 AND current_load=0" + member_lock,
+        "SELECT * FROM members WHERE id=? AND is_active=1 AND available_today=1 AND current_load=0" + member_lock,
         (member_id,),
     ).fetchone()
     if not member:
@@ -685,13 +691,13 @@ class Handler(SimpleHTTPRequestHandler):
                 if not self.require_role("team", "manager"): return
                 return self.hold_vehicle(int(path.split("/")[3]), data)
             if path.startswith("/api/vehicles/") and path.endswith("/resume"):
-                if not self.require_role("team"): return
+                if not self.require_role("team", "manager"): return
                 return self.resume_vehicle(int(path.split("/")[3]))
             if path.startswith("/api/vehicles/") and path.endswith("/reassign"):
                 if not self.require_role("manager"): return
                 return self.reassign_vehicle(int(path.split("/")[3]), data)
             if path.startswith("/api/members/") and path.endswith("/availability"):
-                if not self.require_role("team"): return
+                if not self.require_role("team", "manager"): return
                 return self.set_availability(int(path.split("/")[3]), data)
             self.send_json({"error": "Not found"}, 404)
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
@@ -1074,14 +1080,14 @@ class Handler(SimpleHTTPRequestHandler):
                 if not data.get("memberId"):
                     return self.send_json({"error": "Select a teammate for manual assignment."}, 400)
                 lock = " FOR UPDATE" if USE_POSTGRES else ""
-                member = execute(db, "SELECT * FROM members WHERE id=? AND available_today=1 AND current_load=0" + lock,
+                member = execute(db, "SELECT * FROM members WHERE id=? AND is_active=1 AND available_today=1 AND current_load=0" + lock,
                                  (int(data["memberId"]),)).fetchone()
                 if not member:
                     return self.send_json({"error": "The selected teammate is no longer available. The vehicle remains Upcoming."}, 409)
             else:
                 lock = " FOR UPDATE SKIP LOCKED" if USE_POSTGRES else ""
                 member = execute(db, """
-                  SELECT * FROM members WHERE available_today=1 AND current_load=0
+                  SELECT * FROM members WHERE is_active=1 AND available_today=1 AND current_load=0
                   ORDER BY overall_load,id LIMIT 1
                 """ + lock).fetchone()
             stamp = now_iso()
@@ -1124,9 +1130,9 @@ class Handler(SimpleHTTPRequestHandler):
             begin_write(db)
             if Handler.reject_same_day_duplicate(self, db, data, vin, program, location, assigned_date or None):
                 return
-            member = execute(db, "SELECT * FROM members WHERE id=?", (member_id,)).fetchone()
+            member = execute(db, "SELECT * FROM members WHERE id=? AND is_active=1", (member_id,)).fetchone()
             if not member:
-                return self.send_json({"error": "Select a valid teammate."}, 400)
+                return self.send_json({"error": "Select an active teammate."}, 400)
             insert = """
               INSERT INTO vehicles(vin,program,location,comments,status,assigned_to,
                                    assignment_type,assigned_at,completed_at)
@@ -1198,7 +1204,7 @@ class Handler(SimpleHTTPRequestHandler):
             if old_member_id and requested_member_id and requested_member_id != old_member_id:
                 lock = " FOR UPDATE" if USE_POSTGRES else ""
                 new_member = execute(
-                    db, "SELECT * FROM members WHERE id=? AND available_today=1 AND current_load=0" + lock,
+                    db, "SELECT * FROM members WHERE id=? AND is_active=1 AND available_today=1 AND current_load=0" + lock,
                     (requested_member_id,),
                 ).fetchone()
                 if not new_member:
@@ -1366,13 +1372,13 @@ class Handler(SimpleHTTPRequestHandler):
             if mode == "Manual":
                 lock = " FOR UPDATE" if USE_POSTGRES else ""
                 member = execute(db,
-                    "SELECT * FROM members WHERE id=? AND available_today=1 AND current_load=0" + lock,
+                    "SELECT * FROM members WHERE id=? AND is_active=1 AND available_today=1 AND current_load=0" + lock,
                     (int(data["memberId"]),)
                 ).fetchone()
             else:
                 lock = " FOR UPDATE SKIP LOCKED" if USE_POSTGRES else ""
                 member = execute(db, """
-                  SELECT * FROM members WHERE available_today=1 AND current_load=0
+                  SELECT * FROM members WHERE is_active=1 AND available_today=1 AND current_load=0
                   ORDER BY overall_load, id LIMIT 1
                 """ + lock).fetchone()
             if not member:
@@ -1551,7 +1557,7 @@ class Handler(SimpleHTTPRequestHandler):
             lock = " FOR UPDATE" if USE_POSTGRES else ""
             member = execute(
                 db,
-                "SELECT * FROM members WHERE id=? AND available_today=1 AND current_load=0" + lock,
+                "SELECT * FROM members WHERE id=? AND is_active=1 AND available_today=1 AND current_load=0" + lock,
                 (vehicle["assigned_to"],),
             ).fetchone()
             if not member:
@@ -1583,7 +1589,7 @@ class Handler(SimpleHTTPRequestHandler):
             begin_write(db)
             vehicle = execute(db, "SELECT * FROM vehicles WHERE id=? AND status='Assigned'", (vehicle_id,)).fetchone()
             lock = " FOR UPDATE" if USE_POSTGRES else ""
-            member = execute(db, "SELECT * FROM members WHERE id=? AND available_today=1 AND current_load=0" + lock, (new_member_id,)).fetchone()
+            member = execute(db, "SELECT * FROM members WHERE id=? AND is_active=1 AND available_today=1 AND current_load=0" + lock, (new_member_id,)).fetchone()
             if not vehicle or not member:
                 return self.send_json({"error": "Vehicle or selected teammate is no longer available."}, 409)
             old_id, stamp = vehicle["assigned_to"], now_iso()
@@ -1624,7 +1630,8 @@ class Handler(SimpleHTTPRequestHandler):
         next_kind = None
         with DB_LOCK, connect() as db:
             begin_write(db)
-            execute(db, "UPDATE members SET available_today=? WHERE id=?", (available, member_id))
+            if execute(db, "UPDATE members SET available_today=? WHERE id=? AND is_active=1", (available, member_id)).rowcount != 1:
+                return self.send_json({"error": "Teammate is inactive or does not exist."}, 409)
             if available:
                 next_assignment = resume_oldest_held(db, member_id)
                 next_kind = "Resumed" if next_assignment else None
