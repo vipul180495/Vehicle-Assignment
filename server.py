@@ -195,12 +195,12 @@ def recalculate_member_load(db, member_id):
 
 
 def assign_oldest_waiting(db, member_id):
-    """Assign the oldest queue item to a teammate who just became free."""
-    member_lock = " FOR UPDATE" if USE_POSTGRES else ""
+    """Assign the oldest queue item to the lowest-load eligible teammate."""
+    member_lock = " FOR UPDATE SKIP LOCKED" if USE_POSTGRES else ""
     member = execute(
         db,
-        "SELECT * FROM members WHERE id=? AND is_active=1 AND available_today=1 AND current_load=0" + member_lock,
-        (member_id,),
+        "SELECT * FROM members WHERE is_active=1 AND available_today=1 AND current_load=0 "
+        "ORDER BY overall_load, id LIMIT 1" + member_lock,
     ).fetchone()
     if not member:
         return None
@@ -211,6 +211,7 @@ def assign_oldest_waiting(db, member_id):
     ).fetchone()
     if not vehicle:
         return None
+    member_id = member["id"]
     stamp = now_iso()
     updated = execute(
         db,
