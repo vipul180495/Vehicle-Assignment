@@ -20,6 +20,9 @@ class DeleteDuplicateVehicleTests(unittest.TestCase):
         server.DB_PATH = Path(__file__).resolve().parent / ".test_vehicle_delete.db"
         self.remove_test_database()
         server.init_db()
+        # Legacy scenarios use member 1 as an active fixture.
+        with server.connect() as db:
+            server.execute(db, "UPDATE members SET is_active=1,available_today=1 WHERE id=1")
 
     def tearDown(self):
         self.remove_test_database()
@@ -594,6 +597,23 @@ class DeleteDuplicateVehicleTests(unittest.TestCase):
             self.assertEqual(vehicle["audit_spot"], "27")
             self.assertEqual(vehicle["audit_sent"], 1)
             self.assertIsNotNone(event)
+
+    def test_retirement_preserves_history_and_blocks_reactivation(self):
+        vehicle_id = self.seed_vehicle("RETIRED-HISTORY", "Completed")
+        server.init_db()
+        response = ResponseRecorder()
+        server.Handler.set_availability(response, 1, {"available": True})
+        self.assertEqual(response.status, 409)
+        with server.connect() as db:
+            member = server.execute(db, "SELECT * FROM members WHERE id=1").fetchone()
+            self.assertEqual(member["is_active"], 0)
+            self.assertEqual(member["available_today"], 0)
+            self.assertIsNotNone(server.execute(db, "SELECT id FROM events WHERE vehicle_id=? AND member_id=1", (vehicle_id,)).fetchone())
+        queued = self.seed_vehicle("RETIRED-QUEUE", "Queued", assigned=False)
+        response = ResponseRecorder()
+        server.Handler.assign_vehicle(response, queued, {"assignMode": "Auto"})
+        self.assertEqual(response.status, 200)
+        self.assertNotEqual(response.value["assignedTo"], "Dheeraj Adabala")
 
 
 if __name__ == "__main__":
